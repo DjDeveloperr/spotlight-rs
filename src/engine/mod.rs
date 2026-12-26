@@ -21,8 +21,9 @@ use providers::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Category {
@@ -159,44 +160,100 @@ struct FrecencyEntry {
 }
 
 pub struct SearchEngine {
+    cfg: Config,
     apps: Arc<RwLock<Vec<DesktopApp>>>,
+    apps_fingerprint: Arc<AtomicU64>,
     commands: Arc<RwLock<Vec<OmarchyCommand>>>,
     files: Arc<RwLock<Vec<IndexedFile>>>,
+    last_file_scan: Arc<Mutex<Instant>>,
+    file_scan_running: Arc<AtomicBool>,
     frecency: Arc<RwLock<HashMap<String, FrecencyEntry>>>,
     currencies: CurrencyStore,
     matcher: Matcher,
     pub providers: Arc<ProviderManager>,
     action_done_cb: Arc<RwLock<Option<ActionDoneCallback>>>,
+    apps_changed_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl SearchEngine {
     pub fn new(cfg: Config) -> Self {
         let apps = Arc::new(RwLock::new(apps::scan_apps()));
+        let apps_fingerprint = Arc::new(AtomicU64::new(apps::app_dirs_fingerprint()));
         let commands = Arc::new(RwLock::new(omarchy::load_commands()));
         let files = Arc::new(RwLock::new(Vec::new()));
+        let last_file_scan = Arc::new(Mutex::new(Instant::now()));
+        let file_scan_running = Arc::new(AtomicBool::new(true));
         let frecency = Arc::new(RwLock::new(load_frecency()));
         let currencies = CurrencyStore::new();
         let providers = Arc::new(ProviderManager::new());
+        let apps_changed_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(RwLock::new(None));
 
         // Index files in the background so startup is instant (<15 ms)
-        let files_bg = Arc::clone(&files);
-        let cfg_bg = cfg.clone();
-        std::thread::spawn(move || {
-            let scanned = files::scan_files(&cfg_bg);
-            if let Ok(mut guard) = files_bg.write() {
-                *guard = scanned;
-            }
-        });
+        {
+            let files_bg = Arc::clone(&files);
+            let cfg_bg = cfg.clone();
+            let last_bg = Arc::clone(&last_file_scan);
+            let running_bg = Arc::clone(&file_scan_running);
+            std::thread::spawn(move || {
+                let scanned = files::scan_files(&cfg_bg);
+                if let Ok(mut guard) = files_bg.write() {
+                    *guard = scanned;
+                }
+                if let Ok(mut ts) = last_bg.lock() {
+                    *ts = Instant::now();
+                }
+                running_bg.store(false, Ordering::Release);
+            });
+        }
+
+        // Live inotify watcher: automatically picks up newly installed/removed/edited
+        // .desktop apps and Spotlight provider manifests without restarting the daemon!
+        {
+            let apps_w = Arc::clone(&apps);
+            let fp_w = Arc::clone(&apps_fingerprint);
+            let cb_w = Arc::clone(&apps_changed_cb);
+            let prov_w = Arc::clone(&providers);
+            let cb_prov = Arc::clone(&apps_changed_cb);
+            apps::spawn_fs_watcher(
+                Some(config::providers_dir()),
+                move || {
+                    let scanned = apps::scan_apps();
+                    if let Ok(mut guard) = apps_w.write() {
+                        *guard = scanned;
+                    }
+                    fp_w.store(apps::app_dirs_fingerprint(), Ordering::Release);
+                    if let Ok(guard) = cb_w.read()
+                        && let Some(cb) = guard.as_ref()
+                    {
+                        cb();
+                    }
+                },
+                move || {
+                    prov_w.reload_manifests();
+                    if let Ok(guard) = cb_prov.read()
+                        && let Some(cb) = guard.as_ref()
+                    {
+                        cb();
+                    }
+                },
+            );
+        }
 
         Self {
+            cfg,
             apps,
+            apps_fingerprint,
             commands,
             files,
+            last_file_scan,
+            file_scan_running,
             frecency,
             currencies,
             matcher: Matcher::new(MatcherConfig::DEFAULT),
             providers,
             action_done_cb: Arc::new(RwLock::new(None)),
+            apps_changed_cb,
         }
     }
 
@@ -204,6 +261,63 @@ impl SearchEngine {
         if let Ok(mut guard) = self.action_done_cb.write() {
             *guard = Some(cb);
         }
+    }
+
+    pub fn set_apps_changed_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.apps_changed_cb.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Force an immediate rescan of `.desktop` applications.
+    pub fn reload_apps(&self) {
+        let scanned = apps::scan_apps();
+        if let Ok(mut guard) = self.apps.write() {
+            *guard = scanned;
+        }
+        self.apps_fingerprint
+            .store(apps::app_dirs_fingerprint(), Ordering::Release);
+    }
+
+    /// Fast (<0.05 ms) freshness check invoked when Spotlight opens:
+    /// 1. Rescans apps immediately if any application directory mtime changed (or a new dir appeared).
+    /// 2. Triggers a non-blocking background file-index refresh if >5 minutes stale.
+    /// Returns `true` if apps were reloaded (caller should invalidate desktop icon caches).
+    pub fn refresh_if_stale(&self) -> bool {
+        let mut apps_reloaded = false;
+        let fp = apps::app_dirs_fingerprint();
+        if fp != self.apps_fingerprint.load(Ordering::Acquire) {
+            self.reload_apps();
+            apps_reloaded = true;
+        }
+
+        let files_stale = self
+            .last_file_scan
+            .lock()
+            .is_ok_and(|ts| ts.elapsed() >= Duration::from_secs(300));
+        if files_stale
+            && self
+                .file_scan_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let files_bg = Arc::clone(&self.files);
+            let cfg_bg = self.cfg.clone();
+            let last_bg = Arc::clone(&self.last_file_scan);
+            let running_bg = Arc::clone(&self.file_scan_running);
+            std::thread::spawn(move || {
+                let scanned = files::scan_files(&cfg_bg);
+                if let Ok(mut guard) = files_bg.write() {
+                    *guard = scanned;
+                }
+                if let Ok(mut ts) = last_bg.lock() {
+                    *ts = Instant::now();
+                }
+                running_bg.store(false, Ordering::Release);
+            });
+        }
+
+        apps_reloaded
     }
 
     pub fn categories(&self) -> Vec<Category> {

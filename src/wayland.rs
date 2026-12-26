@@ -64,11 +64,13 @@ pub enum IpcCmd {
     RegisterProvider(ProviderManifest),
     UnregisterProvider(String),
     ReloadProviders,
+    ReloadApps,
 }
 
 #[derive(Debug)]
 enum UiWakeup {
     RefreshSearch,
+    AppsReloaded,
     Redraw,
     ActionDone { toast: Option<String>, refresh: bool },
 }
@@ -181,7 +183,10 @@ impl AppState {
             self.renderer.upload_backdrop_rgba(bw, bh, &rgba);
         }
 
-        // 2. Refresh theme & prepare UI state (preserving query/selection on Cmd+Space toggle)
+        // 2. Refresh stale apps/files & theme, then prepare UI state (preserving query/selection on toggle)
+        if self.engine.refresh_if_stale() {
+            self.ui.icon_loader.invalidate_desktop_caches();
+        }
         let theme = Theme::load_omarchy();
         self.renderer.dpi_scale = scale as f32;
         self.renderer.text.set_dpi_scale(scale as f32);
@@ -606,6 +611,12 @@ pub fn run(daemon_mode: bool, initial_query: Option<String>) -> Result<(), Strin
             let _ = tx.send(UiWakeup::ActionDone { toast, refresh });
         }));
     }
+    {
+        let tx = wake_tx.clone();
+        engine.set_apps_changed_callback(Arc::new(move || {
+            let _ = tx.send(UiWakeup::AppsReloaded);
+        }));
+    }
 
     let mut event_loop: EventLoop<'static, AppState> =
         EventLoop::try_new().map_err(|e| format!("calloop init failed: {e}"))?;
@@ -642,6 +653,13 @@ pub fn run(daemon_mode: bool, initial_query: Option<String>) -> Result<(), Strin
             if let ChannelEvent::Msg(msg) = evt {
                 match msg {
                     UiWakeup::RefreshSearch => {
+                        if state.window.is_some() && !state.ui.closing {
+                            state.ui.refresh_search(&mut state.engine);
+                            state.request_redraw();
+                        }
+                    }
+                    UiWakeup::AppsReloaded => {
+                        state.ui.icon_loader.invalidate_desktop_caches();
                         if state.window.is_some() && !state.ui.closing {
                             state.ui.refresh_search(&mut state.engine);
                             state.request_redraw();
@@ -691,6 +709,8 @@ pub fn run(daemon_mode: bool, initial_query: Option<String>) -> Result<(), Strin
                         IpcCmd::Quit
                     } else if cmd == "reload-providers" {
                         IpcCmd::ReloadProviders
+                    } else if cmd == "reload-apps" {
+                        IpcCmd::ReloadApps
                     } else if let Some(json) = cmd.strip_prefix("register-provider ") {
                         match serde_json::from_str::<ProviderManifest>(json.trim()) {
                             Ok(m) => IpcCmd::RegisterProvider(m),
@@ -746,6 +766,14 @@ pub fn run(daemon_mode: bool, initial_query: Option<String>) -> Result<(), Strin
                         }
                         IpcCmd::ReloadProviders => {
                             state.engine.providers.reload_manifests();
+                            if state.window.is_some() && !state.ui.closing {
+                                state.ui.refresh_search(&mut state.engine);
+                                state.request_redraw();
+                            }
+                        }
+                        IpcCmd::ReloadApps => {
+                            state.engine.reload_apps();
+                            state.ui.icon_loader.invalidate_desktop_caches();
                             if state.window.is_some() && !state.ui.closing {
                                 state.ui.refresh_search(&mut state.engine);
                                 state.request_redraw();

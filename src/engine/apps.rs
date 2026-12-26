@@ -1,6 +1,10 @@
 use std::collections::HashSet;
+use std::ffi::CString;
+use std::hash::{Hash, Hasher};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -45,7 +49,7 @@ pub fn scan_apps() -> Vec<DesktopApp> {
     apps
 }
 
-fn app_dirs() -> Vec<PathBuf> {
+pub fn app_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: PathBuf| {
@@ -69,6 +73,137 @@ fn app_dirs() -> Vec<PathBuf> {
     push(PathBuf::from("/usr/local/share/applications"));
     push(PathBuf::from("/usr/share/applications"));
     out
+}
+
+/// Fast (<0.05 ms) fingerprint of all `.desktop` application directories based on
+/// directory paths and modification timestamps, used as a fallback if a new dir
+/// was created after startup.
+pub fn app_dirs_fingerprint() -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for dir in app_dirs() {
+        dir.hash(&mut hasher);
+        if let Ok(meta) = std::fs::metadata(&dir)
+            && let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+        {
+            dur.as_secs().hash(&mut hasher);
+            dur.subsec_nanos().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Spawn a zero-CPU-idle Linux `inotify` watcher thread over all `.desktop`
+/// application directories and optional extra directories (e.g. Spotlight
+/// providers). Coalesces burst filesystem events over a 150 ms window before
+/// invoking callbacks.
+pub fn spawn_fs_watcher(
+    providers_dir: Option<PathBuf>,
+    on_apps_changed: impl Fn() + Send + 'static,
+    on_providers_changed: impl Fn() + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+
+        let mask: u32 = libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
+            | libc::IN_ATTRIB;
+
+        let mut app_wds = HashSet::new();
+        for dir in app_dirs() {
+            if let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) {
+                let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
+                if wd >= 0 {
+                    app_wds.insert(wd);
+                }
+            }
+        }
+
+        let mut provider_wd: Option<i32> = None;
+        if let Some(pdir) = providers_dir {
+            let _ = std::fs::create_dir_all(&pdir);
+            if let Ok(cpath) = CString::new(pdir.as_os_str().as_bytes()) {
+                let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
+                if wd >= 0 {
+                    provider_wd = Some(wd);
+                }
+            }
+        }
+
+        if app_wds.is_empty() && provider_wd.is_none() {
+            unsafe { libc::close(fd) };
+            return;
+        }
+
+        let mut buf = [0u8; 4096];
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let mut apps_dirty = false;
+            let mut providers_dirty = false;
+            let mut classify = |bytes: &[u8]| {
+                let mut offset = 0usize;
+                while offset + hdr_size <= bytes.len() {
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(bytes.as_ptr().add(offset) as *const libc::inotify_event)
+                    };
+                    if app_wds.contains(&ev.wd) {
+                        apps_dirty = true;
+                    }
+                    if provider_wd == Some(ev.wd) {
+                        providers_dirty = true;
+                    }
+                    offset += hdr_size + ev.len as usize;
+                }
+            };
+
+            classify(&buf[..n as usize]);
+
+            // Debounce burst writes (e.g. package install creating .desktop + updating cache)
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 150) };
+                if ready <= 0 {
+                    break;
+                }
+                let m = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if m <= 0 {
+                    break;
+                }
+                classify(&buf[..m as usize]);
+            }
+
+            if apps_dirty {
+                on_apps_changed();
+            }
+            if providers_dirty {
+                on_providers_changed();
+            }
+        }
+
+        unsafe { libc::close(fd) };
+    });
 }
 
 fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {

@@ -75,6 +75,12 @@ impl IconLoader {
         self.wakeup = Some(cb);
     }
 
+    /// Clear cached desktop icon resolutions (e.g. after a new app or icon is installed).
+    pub fn invalidate_desktop_caches(&mut self) {
+        self.path_cache.clear();
+        self.decoded_cache.retain(|k, _| !k.starts_with("desk:"));
+    }
+
     pub fn load_glyph(&mut self, name: &str, px: u32, color_rgba: [u8; 4]) -> Option<DecodedIcon> {
         let key = format!(
             "glyph:{}:{}:{:02x}{:02x}{:02x}{:02x}",
