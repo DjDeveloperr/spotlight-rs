@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+hyprland-plugin/*.so
+hyprland-plugin/*.o
+*.log
+.DS_Store

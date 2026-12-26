@@ -1,0 +1,55 @@
+[package]
+name = "spotlight"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Wayland Liquid Glass Spotlight launcher for Linux/Hyprland with extensible Provider API and Apple Music (Lyra) integration"
+repository = "https://github.com/DjDeveloperr/spotlight-rs"
+default-run = "spotlight"
+
+[[bin]]
+name = "spotlight"
+path = "src/main.rs"
+
+[[bin]]
+name = "spotlight-provider-lyra"
+path = "src/bin/spotlight_provider_lyra.rs"
+
+[dependencies]
+# GPU rendering
+wgpu = "24"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+
+# Wayland layer-shell + screencopy + input
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+raw-window-handle = "0.6"
+
+# Text & Icons & Images
+cosmic-text = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+resvg = "0.44"
+tiny-skia = "0.11"
+
+# Search, files, timezones, currency, config
+nucleo-matcher = "0.3"
+chrono = "0.4"
+chrono-tz = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+walkdir = "2"
+dirs = "5"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+libc = "0.2"
+libglass = { git = "https://github.com/DjDeveloperr/libglass", branch = "main" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

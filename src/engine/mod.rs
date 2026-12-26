@@ -1,0 +1,894 @@
+pub mod apps;
+pub mod calc;
+pub mod convert;
+pub mod files;
+pub mod omarchy;
+pub mod providers;
+pub mod timezone;
+pub mod web;
+
+use crate::config::{self, Config};
+use apps::DesktopApp;
+use convert::CurrencyStore;
+use files::{FileKind, IndexedFile};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
+use omarchy::OmarchyCommand;
+use providers::{
+    ActiveProviderScope, ProviderAction, ProviderHero, ProviderIcon, ProviderManager,
+    ProviderModifiers, ProviderQueryResult,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Category {
+    All,
+    Apps,
+    Actions,
+    Files,
+    Provider { id: String, label: String },
+}
+
+impl Category {
+    pub fn label(&self) -> &str {
+        match self {
+            Category::All => "All",
+            Category::Apps => "Apps",
+            Category::Actions => "Actions",
+            Category::Files => "Files",
+            Category::Provider { label, .. } => label.as_str(),
+        }
+    }
+
+    pub fn provider_id(&self) -> Option<&str> {
+        match self {
+            Category::Provider { id, .. } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HeroKind {
+    Calc {
+        expression: String,
+        answer: String,
+        subtitle: String,
+        copy_raw: String,
+    },
+    Convert {
+        from: String,
+        to: String,
+        subtitle: String,
+        copy_raw: String,
+    },
+    Time {
+        left_label: String,
+        headline: String,
+        subtitle: String,
+        copy_raw: String,
+    },
+    Rich {
+        provider_id: String,
+        title: String,
+        subtitle: String,
+        badge: String,
+        meta: String,
+        progress: Option<f32>,
+        icon: IconHint,
+        accent: Option<[f32; 4]>,
+        action: Option<ProviderAction>,
+        secondary_action: Option<ProviderAction>,
+        copy_raw: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum ItemAction {
+    App(DesktopApp),
+    Command {
+        id: String,
+        exec: String,
+    },
+    File(PathBuf),
+    Url(String),
+    Copy {
+        text: String,
+        label: String,
+    },
+    Provider {
+        provider_id: String,
+        action: ProviderAction,
+        secondary: Option<ProviderAction>,
+    },
+    SetQuery(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum IconHint {
+    DesktopIcon(String),
+    Glyph(String),
+    ImageThumb(PathBuf),
+    ImageUrl(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub hint: String,
+    pub category_tag: String,
+    pub icon: IconHint,
+    pub action: ItemAction,
+    pub preview_path: Option<PathBuf>,
+    pub preview_url: Option<String>,
+    pub preview_subtitle: Option<String>,
+    pub file_size: Option<u64>,
+    pub file_kind: Option<FileKind>,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResponse {
+    pub hero: Option<HeroKind>,
+    pub items: Vec<SearchItem>,
+    pub elapsed_ms: f32,
+    pub active_scope: Option<ActiveProviderScope>,
+    pub providers_loading: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExecuteOutcome {
+    Close,
+    KeepOpen { toast: Option<String>, refresh: bool },
+    SetQuery(String),
+}
+
+pub type ActionDoneCallback = Arc<dyn Fn(Option<String>, bool) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FrecencyEntry {
+    count: u32,
+    last_used: u64,
+}
+
+pub struct SearchEngine {
+    apps: Arc<RwLock<Vec<DesktopApp>>>,
+    commands: Arc<RwLock<Vec<OmarchyCommand>>>,
+    files: Arc<RwLock<Vec<IndexedFile>>>,
+    frecency: Arc<RwLock<HashMap<String, FrecencyEntry>>>,
+    currencies: CurrencyStore,
+    matcher: Matcher,
+    pub providers: Arc<ProviderManager>,
+    action_done_cb: Arc<RwLock<Option<ActionDoneCallback>>>,
+}
+
+impl SearchEngine {
+    pub fn new(cfg: Config) -> Self {
+        let apps = Arc::new(RwLock::new(apps::scan_apps()));
+        let commands = Arc::new(RwLock::new(omarchy::load_commands()));
+        let files = Arc::new(RwLock::new(Vec::new()));
+        let frecency = Arc::new(RwLock::new(load_frecency()));
+        let currencies = CurrencyStore::new();
+        let providers = Arc::new(ProviderManager::new());
+
+        // Index files in the background so startup is instant (<15 ms)
+        let files_bg = Arc::clone(&files);
+        let cfg_bg = cfg.clone();
+        std::thread::spawn(move || {
+            let scanned = files::scan_files(&cfg_bg);
+            if let Ok(mut guard) = files_bg.write() {
+                *guard = scanned;
+            }
+        });
+
+        Self {
+            apps,
+            commands,
+            files,
+            frecency,
+            currencies,
+            matcher: Matcher::new(MatcherConfig::DEFAULT),
+            providers,
+            action_done_cb: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn set_action_done_callback(&self, cb: ActionDoneCallback) {
+        if let Ok(mut guard) = self.action_done_cb.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn categories(&self) -> Vec<Category> {
+        let mut cats = vec![
+            Category::All,
+            Category::Apps,
+            Category::Actions,
+            Category::Files,
+        ];
+        for (id, label) in self.providers.provider_tabs() {
+            cats.push(Category::Provider { id, label });
+        }
+        cats
+    }
+
+    pub fn search(&mut self, query: &str, category: &Category, limit: usize) -> SearchResponse {
+        self.search_inner(query, category, limit, false)
+    }
+
+    pub fn search_blocking(
+        &mut self,
+        query: &str,
+        category: &Category,
+        limit: usize,
+    ) -> SearchResponse {
+        self.search_inner(query, category, limit, true)
+    }
+
+    fn search_inner(
+        &mut self,
+        query: &str,
+        category: &Category,
+        limit: usize,
+        blocking: bool,
+    ) -> SearchResponse {
+        let t0 = std::time::Instant::now();
+        let q = query.trim();
+
+        // 0. Query extensible providers (scoped tab, keyword trigger, global search, or live status)
+        let allow_global = matches!(category, Category::All);
+        let (active_scope, provider_results, providers_loading) = if blocking {
+            let (scope, res) =
+                self.providers
+                    .query_blocking(query, category.provider_id(), allow_global, limit);
+            (scope, res, false)
+        } else {
+            self.providers
+                .query_async(query, category.provider_id(), allow_global, limit)
+        };
+
+        let scoped_to_provider = active_scope.is_some();
+
+        // 1. Instant built-in hero answers (calc, currency/unit conversion, timezone/world clock)
+        let mut hero = None;
+        if !q.is_empty() && matches!(category, Category::All) && !scoped_to_provider {
+            if let Some(conv) = convert::evaluate(q, &self.currencies) {
+                hero = Some(HeroKind::Convert {
+                    from: conv.from_display,
+                    to: conv.to_display,
+                    subtitle: conv.subtitle,
+                    copy_raw: conv.copy_raw,
+                });
+            } else if let Some(tm) = timezone::evaluate(q) {
+                hero = Some(HeroKind::Time {
+                    left_label: tm.left_label,
+                    headline: tm.headline,
+                    subtitle: tm.subtitle,
+                    copy_raw: tm.copy_raw,
+                });
+            } else if let Some(c) = calc::evaluate(q) {
+                hero = Some(HeroKind::Calc {
+                    expression: c.expression,
+                    answer: c.display,
+                    subtitle: c.subtitle,
+                    copy_raw: c.raw,
+                });
+            }
+        }
+
+        let now = now_unix();
+        let frec = self.frecency.read().ok();
+        let frec_boost = |id: &str| -> f64 {
+            let Some(map) = frec.as_ref() else {
+                return 0.0;
+            };
+            let Some(e) = map.get(id) else {
+                return 0.0;
+            };
+            let age_days = (now.saturating_sub(e.last_used) as f64) / 86400.0;
+            (e.count as f64).ln_1p() * 140.0 / (1.0 + age_days / 14.0)
+        };
+
+        let mut items = Vec::new();
+
+        // 1b. Merge Provider heroes & items
+        for pr in &provider_results {
+            if hero.is_none()
+                && let Some(ph) = &pr.response.hero
+            {
+                hero = Some(provider_hero_to_hero_kind(pr, ph));
+            }
+            for pi in &pr.response.items {
+                let full_id = format!("provider:{}:{}", pr.provider_id, pi.id);
+                let icon = convert_provider_icon(pi.icon.as_ref(), &pr.provider_icon);
+                let cat_tag = if pi.category.is_empty() {
+                    pr.provider_name.clone()
+                } else {
+                    pi.category.clone()
+                };
+                let hint = if pi.hint.is_empty() {
+                    pr.provider_name.clone()
+                } else {
+                    pi.hint.clone()
+                };
+                let (preview_path, preview_url) = match pi.preview_image.as_deref() {
+                    Some(img) if img.starts_with("http://") || img.starts_with("https://") => {
+                        (None, Some(img.to_string()))
+                    }
+                    Some(img) if img.starts_with("file://") => {
+                        (Some(PathBuf::from(img.trim_start_matches("file://"))), None)
+                    }
+                    Some(img) if !img.is_empty() => (Some(PathBuf::from(img)), None),
+                    _ => (None, None),
+                };
+                let score_base = if pr.scoped {
+                    pi.score
+                } else {
+                    // Blend global provider scores cleanly alongside local apps/actions/files
+                    pi.score + pr.priority * 0.65
+                };
+                items.push(SearchItem {
+                    id: full_id.clone(),
+                    title: pi.title.clone(),
+                    subtitle: pi.subtitle.clone(),
+                    hint,
+                    category_tag: cat_tag,
+                    icon,
+                    action: ItemAction::Provider {
+                        provider_id: pr.provider_id.clone(),
+                        action: pi.action.clone(),
+                        secondary: pi.secondary_action.clone(),
+                    },
+                    preview_path,
+                    preview_url,
+                    preview_subtitle: pi.preview_subtitle.clone(),
+                    file_size: None,
+                    file_kind: None,
+                    score: score_base + frec_boost(&full_id) * 0.35,
+                });
+            }
+        }
+
+        // If scoped to a provider (tab or keyword trigger), don't pollute with unrelated local items
+        if !scoped_to_provider {
+            // 2. Web shortcut / URL
+            if !q.is_empty()
+                && matches!(category, Category::All)
+                && let Some(w) = web::evaluate(q)
+            {
+                items.push(SearchItem {
+                    id: format!("web:{}", w.url),
+                    title: w.title,
+                    subtitle: w.subtitle,
+                    hint: "Open".into(),
+                    category_tag: "Web".into(),
+                    icon: IconHint::Glyph("web".into()),
+                    action: ItemAction::Url(w.url),
+                    preview_path: None,
+                    preview_url: None,
+                    preview_subtitle: None,
+                    file_size: None,
+                    file_kind: None,
+                    score: 1200.0,
+                });
+            }
+
+            let pat = if q.is_empty() {
+                None
+            } else {
+                Some(Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart))
+            };
+            let mut buf = Vec::new();
+            let q_low = q.to_ascii_lowercase();
+
+            // 3. Applications
+            let hero_min_score = if hero.is_some() && !q.is_empty() {
+                160.0
+            } else {
+                0.0
+            };
+            if matches!(category, Category::All | Category::Apps)
+                && let Ok(apps) = self.apps.read()
+            {
+                for app in apps.iter() {
+                    let score = if let Some(p) = pat.as_ref() {
+                        let s_name = p
+                            .score(Utf32Str::new(&app.name, &mut buf), &mut self.matcher)
+                            .unwrap_or(0) as f64;
+                        let s_extra = if s_name == 0.0 {
+                            let extra = format!("{} {}", app.comment, app.keywords);
+                            p.score(Utf32Str::new(&extra, &mut buf), &mut self.matcher)
+                                .unwrap_or(0) as f64
+                                * 0.55
+                        } else {
+                            0.0
+                        };
+                        let base = s_name.max(s_extra);
+                        if base <= hero_min_score {
+                            continue;
+                        }
+                        let prefix_bonus = if app.name.to_ascii_lowercase().starts_with(&q_low) {
+                            220.0
+                        } else {
+                            0.0
+                        };
+                        base + prefix_bonus + 180.0 + frec_boost(&app.id)
+                    } else {
+                        let fb = frec_boost(&app.id);
+                        if matches!(category, Category::All) && fb <= 0.0 {
+                            10.0
+                        } else {
+                            200.0 + fb
+                        }
+                    };
+
+                    items.push(SearchItem {
+                        id: app.id.clone(),
+                        title: app.name.clone(),
+                        subtitle: app.comment.clone(),
+                        hint: "App".into(),
+                        category_tag: "Apps".into(),
+                        icon: IconHint::DesktopIcon(app.icon.clone()),
+                        action: ItemAction::App(app.clone()),
+                        preview_path: None,
+                        preview_url: None,
+                        preview_subtitle: None,
+                        file_size: None,
+                        file_kind: None,
+                        score,
+                    });
+                }
+            }
+
+            // 4. Omarchy Actions
+            if matches!(category, Category::All | Category::Actions)
+                && let Ok(cmds) = self.commands.read()
+            {
+                for cmd in cmds.iter() {
+                    let score = if let Some(p) = pat.as_ref() {
+                        let s_title = p
+                            .score(Utf32Str::new(&cmd.title, &mut buf), &mut self.matcher)
+                            .unwrap_or(0) as f64;
+                        let s_kw = p
+                            .score(Utf32Str::new(&cmd.keywords, &mut buf), &mut self.matcher)
+                            .unwrap_or(0) as f64
+                            * 0.65;
+                        let base = s_title.max(s_kw);
+                        if base <= hero_min_score {
+                            continue;
+                        }
+                        let prefix_bonus = if cmd.title.to_ascii_lowercase().starts_with(&q_low) {
+                            140.0
+                        } else {
+                            0.0
+                        };
+                        let destructive_penalty = if cmd.breadcrumb.starts_with("Remove")
+                            && !q_low.contains("remove")
+                        {
+                            -65.0
+                        } else {
+                            0.0
+                        };
+                        base + prefix_bonus + 90.0 + destructive_penalty + frec_boost(&cmd.id)
+                    } else {
+                        if matches!(category, Category::All) {
+                            continue;
+                        }
+                        100.0 + frec_boost(&cmd.id)
+                    };
+
+                    items.push(SearchItem {
+                        id: cmd.id.clone(),
+                        title: cmd.title.clone(),
+                        subtitle: cmd.breadcrumb.clone(),
+                        hint: "Action".into(),
+                        category_tag: "Actions".into(),
+                        icon: IconHint::Glyph("action".into()),
+                        action: ItemAction::Command {
+                            id: cmd.id.clone(),
+                            exec: cmd.exec.clone(),
+                        },
+                        preview_path: None,
+                        preview_url: None,
+                        preview_subtitle: None,
+                        file_size: None,
+                        file_kind: None,
+                        score,
+                    });
+                }
+            }
+
+            // 5. Files
+            if matches!(category, Category::All | Category::Files)
+                && let Ok(files) = self.files.read()
+            {
+                for f in files.iter() {
+                    let score = if let Some(p) = pat.as_ref() {
+                        let s_name = p
+                            .score(Utf32Str::new(&f.name, &mut buf), &mut self.matcher)
+                            .unwrap_or(0) as f64;
+                        let s_dir = if s_name == 0.0 {
+                            p.score(Utf32Str::new(&f.short_dir, &mut buf), &mut self.matcher)
+                                .unwrap_or(0) as f64
+                                * 0.45
+                        } else {
+                            0.0
+                        };
+                        let base = s_name.max(s_dir);
+                        if base <= hero_min_score {
+                            continue;
+                        }
+                        let prefix_bonus = if f.name.to_ascii_lowercase().starts_with(&q_low) {
+                            120.0
+                        } else {
+                            0.0
+                        };
+                        base + prefix_bonus
+                    } else {
+                        if matches!(category, Category::All) {
+                            continue;
+                        }
+                        (f.mtime as f64) / 1e9
+                    };
+
+                    let icon = match f.kind {
+                        FileKind::Image => IconHint::ImageThumb(f.path.clone()),
+                        FileKind::Doc => IconHint::Glyph("doc".into()),
+                        FileKind::Video => IconHint::Glyph("video".into()),
+                        FileKind::Audio | FileKind::Other => IconHint::Glyph("file".into()),
+                    };
+                    items.push(SearchItem {
+                        id: format!("file:{}", f.path.display()),
+                        title: f.name.clone(),
+                        subtitle: format!("{} · {}", f.short_dir, files::human_size(f.size)),
+                        hint: match f.kind {
+                            FileKind::Image => "Image".into(),
+                            FileKind::Doc => "Doc".into(),
+                            FileKind::Video => "Video".into(),
+                            FileKind::Audio => "Audio".into(),
+                            FileKind::Other => "File".into(),
+                        },
+                        category_tag: "Files".into(),
+                        icon,
+                        action: ItemAction::File(f.path.clone()),
+                        preview_path: Some(f.path.clone()),
+                        preview_url: None,
+                        preview_subtitle: None,
+                        file_size: Some(f.size),
+                        file_kind: Some(f.kind),
+                        score,
+                    });
+                }
+            }
+        }
+
+        drop(frec);
+
+        items.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        items.truncate(limit);
+
+        // If user typed something and nothing matched (no hero, no items, not scoped, not loading), offer Google search
+        if !q.is_empty()
+            && !scoped_to_provider
+            && !providers_loading
+            && hero.is_none()
+            && items.is_empty()
+        {
+            let url = format!("https://www.google.com/search?q={}", q.replace(' ', "+"));
+            items.push(SearchItem {
+                id: format!("web:search:{}", q),
+                title: format!("Search Google for “{}”", q),
+                subtitle: "Web Search · Enter to open in browser".into(),
+                hint: "Web".into(),
+                category_tag: "Web".into(),
+                icon: IconHint::Glyph("web".into()),
+                action: ItemAction::Url(url),
+                preview_path: None,
+                preview_url: None,
+                preview_subtitle: None,
+                file_size: None,
+                file_kind: None,
+                score: 1.0,
+            });
+        }
+
+        SearchResponse {
+            hero,
+            items,
+            elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            active_scope,
+            providers_loading,
+        }
+    }
+
+    pub fn execute_item(&self, item: &SearchItem, secondary: bool) -> ExecuteOutcome {
+        self.record_use(&item.id);
+        match &item.action {
+            ItemAction::App(app) => {
+                apps::launch_desktop_app(app);
+                ExecuteOutcome::Close
+            }
+            ItemAction::Command { exec, .. } => {
+                apps::launch_shell_command(exec);
+                ExecuteOutcome::Close
+            }
+            ItemAction::File(path) => {
+                if secondary {
+                    apps::reveal_in_files(path);
+                } else if let Some(s) = path.to_str() {
+                    apps::open_path_or_url(s);
+                }
+                ExecuteOutcome::Close
+            }
+            ItemAction::Url(url) => {
+                apps::open_path_or_url(url);
+                ExecuteOutcome::Close
+            }
+            ItemAction::Copy { text, label } => {
+                apps::copy_to_clipboard(text);
+                ExecuteOutcome::KeepOpen {
+                    toast: Some(format!("Copied {}", label)),
+                    refresh: false,
+                }
+            }
+            ItemAction::SetQuery(q) => ExecuteOutcome::SetQuery(q.clone()),
+            ItemAction::Provider {
+                provider_id,
+                action,
+                secondary: sec_action,
+            } => {
+                let chosen = if secondary {
+                    sec_action.as_ref().unwrap_or(action)
+                } else {
+                    action
+                };
+                self.execute_provider_action(provider_id, chosen, secondary)
+            }
+        }
+    }
+
+    pub fn execute_hero(&self, hero: &HeroKind, secondary: bool) -> ExecuteOutcome {
+        match hero {
+            HeroKind::Rich {
+                provider_id,
+                action,
+                secondary_action,
+                copy_raw,
+                title,
+                ..
+            } => {
+                let chosen = if secondary {
+                    secondary_action.as_ref().or(action.as_ref())
+                } else {
+                    action.as_ref()
+                };
+                if let Some(act) = chosen {
+                    self.execute_provider_action(provider_id, act, secondary)
+                } else {
+                    apps::copy_to_clipboard(copy_raw);
+                    ExecuteOutcome::KeepOpen {
+                        toast: Some(format!("Copied {}", title)),
+                        refresh: false,
+                    }
+                }
+            }
+            _ => {
+                let msg = self.copy_hero(hero);
+                ExecuteOutcome::KeepOpen {
+                    toast: Some(msg),
+                    refresh: false,
+                }
+            }
+        }
+    }
+
+    fn execute_provider_action(
+        &self,
+        provider_id: &str,
+        action: &ProviderAction,
+        secondary: bool,
+    ) -> ExecuteOutcome {
+        match action.kind.as_str() {
+            "query" => {
+                let q = action.value.clone().unwrap_or_default();
+                ExecuteOutcome::SetQuery(q)
+            }
+            "exec" => {
+                if let Some(cmd) = action.value.as_deref() {
+                    apps::launch_shell_command(cmd);
+                }
+                if action.keep_open {
+                    ExecuteOutcome::KeepOpen {
+                        toast: action.toast.clone(),
+                        refresh: action.refresh,
+                    }
+                } else {
+                    ExecuteOutcome::Close
+                }
+            }
+            "url" => {
+                if let Some(url) = action.value.as_deref() {
+                    apps::open_path_or_url(url);
+                }
+                if action.keep_open {
+                    ExecuteOutcome::KeepOpen {
+                        toast: action.toast.clone(),
+                        refresh: action.refresh,
+                    }
+                } else {
+                    ExecuteOutcome::Close
+                }
+            }
+            "file" => {
+                if let Some(path) = action.value.as_deref() {
+                    if secondary {
+                        apps::reveal_in_files(std::path::Path::new(path));
+                    } else {
+                        apps::open_path_or_url(path);
+                    }
+                }
+                ExecuteOutcome::Close
+            }
+            "copy" => {
+                let text = action.value.clone().unwrap_or_default();
+                apps::copy_to_clipboard(&text);
+                ExecuteOutcome::KeepOpen {
+                    toast: action
+                        .toast
+                        .clone()
+                        .or_else(|| Some("Copied to clipboard".to_string())),
+                    refresh: false,
+                }
+            }
+            _ => {
+                // "provider": dispatch `op: "execute"` asynchronously to the provider
+                let action_id = action.action_id.clone().unwrap_or_default();
+                let payload = action.payload.clone();
+                let mods = ProviderModifiers {
+                    ctrl: secondary,
+                    alt: false,
+                    shift: false,
+                };
+                let cb_holder = self.action_done_cb.read().ok().and_then(|g| g.clone());
+                self.providers.execute_async(
+                    provider_id.to_string(),
+                    action_id,
+                    payload,
+                    mods,
+                    action.refresh,
+                    move |toast, refresh| {
+                        if let Some(cb) = cb_holder {
+                            cb(toast, refresh);
+                        }
+                    },
+                );
+                if action.keep_open {
+                    ExecuteOutcome::KeepOpen {
+                        toast: action.toast.clone(),
+                        refresh: action.refresh,
+                    }
+                } else {
+                    ExecuteOutcome::Close
+                }
+            }
+        }
+    }
+
+    pub fn copy_hero(&self, hero: &HeroKind) -> String {
+        let (raw, label) = match hero {
+            HeroKind::Calc {
+                copy_raw, answer, ..
+            } => (copy_raw.as_str(), answer.as_str()),
+            HeroKind::Convert { copy_raw, to, .. } => (copy_raw.as_str(), to.as_str()),
+            HeroKind::Time {
+                copy_raw, headline, ..
+            } => (copy_raw.as_str(), headline.as_str()),
+            HeroKind::Rich {
+                copy_raw, title, ..
+            } => (copy_raw.as_str(), title.as_str()),
+        };
+        apps::copy_to_clipboard(raw);
+        format!("Copied {}", label)
+    }
+
+    fn record_use(&self, id: &str) {
+        if let Ok(mut guard) = self.frecency.write() {
+            let e = guard.entry(id.to_string()).or_insert(FrecencyEntry {
+                count: 0,
+                last_used: 0,
+            });
+            e.count = e.count.saturating_add(1);
+            e.last_used = now_unix();
+            save_frecency(&guard);
+        }
+    }
+}
+
+fn provider_hero_to_hero_kind(pr: &ProviderQueryResult, ph: &ProviderHero) -> HeroKind {
+    let icon = convert_provider_icon(ph.icon.as_ref(), &pr.provider_icon);
+    let accent = ph
+        .accent
+        .as_deref()
+        .or(pr.provider_accent.as_deref())
+        .and_then(parse_hex_rgba);
+    let copy_raw = ph
+        .copy_text
+        .clone()
+        .unwrap_or_else(|| format!("{} — {}", ph.title, ph.subtitle));
+    HeroKind::Rich {
+        provider_id: pr.provider_id.clone(),
+        title: ph.title.clone(),
+        subtitle: ph.subtitle.clone(),
+        badge: ph.badge.clone(),
+        meta: ph.meta.clone(),
+        progress: ph.progress.map(|p| p.clamp(0.0, 1.0)),
+        icon,
+        accent,
+        action: ph.action.clone(),
+        secondary_action: ph.secondary_action.clone(),
+        copy_raw,
+    }
+}
+
+fn convert_provider_icon(icon: Option<&ProviderIcon>, fallback_desktop: &str) -> IconHint {
+    if let Some(ic) = icon {
+        match ic.kind.as_str() {
+            "url" if !ic.value.is_empty() => return IconHint::ImageUrl(ic.value.clone()),
+            "path" if !ic.value.is_empty() => return IconHint::ImageThumb(PathBuf::from(&ic.value)),
+            "desktop" if !ic.value.is_empty() => return IconHint::DesktopIcon(ic.value.clone()),
+            "glyph" if !ic.value.is_empty() => return IconHint::Glyph(ic.value.clone()),
+            _ => {}
+        }
+    }
+    if !fallback_desktop.is_empty() {
+        IconHint::DesktopIcon(fallback_desktop.to_string())
+    } else {
+        IconHint::Glyph("action".into())
+    }
+}
+
+pub fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    Some([r, g, b, 1.0])
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_frecency() -> HashMap<String, FrecencyEntry> {
+    let path = config::state_dir().join("frecency.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_frecency(map: &HashMap<String, FrecencyEntry>) {
+    let dir = config::state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = std::fs::write(dir.join("frecency.json"), json);
+    }
+}
