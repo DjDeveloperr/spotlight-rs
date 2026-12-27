@@ -188,6 +188,7 @@ pub struct DrawList {
 
 pub struct GpuRenderer {
     pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub format: wgpu::TextureFormat,
@@ -228,16 +229,40 @@ pub struct GpuRenderer {
 
 impl GpuRenderer {
     pub fn new(dpi_scale: f32) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok_or_else(|| "No compatible GPU adapter found".to_string())?;
+        // Prefer Vulkan directly (Wayland supports PreMultiplied alpha cleanly and avoids
+        // initializing an unused GL/EGL context that only reports Opaque). Fall back to GL
+        // only when no Vulkan adapter is available.
+        let (instance, adapter) = {
+            let vk_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                flags: wgpu::InstanceFlags::from_build_config()
+                    | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+                ..Default::default()
+            });
+            if let Some(a) = pollster::block_on(vk_instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                },
+            )) {
+                (vk_instance, a)
+            } else {
+                let gl_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::GL,
+                    ..Default::default()
+                });
+                let a = pollster::block_on(gl_instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    },
+                ))
+                .ok_or_else(|| "No compatible GPU adapter found".to_string())?;
+                (gl_instance, a)
+            }
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -251,11 +276,12 @@ impl GpuRenderer {
         .map_err(|e| format!("Failed to create GPU device: {e}"))?;
 
         let format = wgpu::TextureFormat::Bgra8Unorm;
-        Self::from_device(instance, device, queue, format, dpi_scale)
+        Self::from_device(instance, adapter, device, queue, format, dpi_scale)
     }
 
     pub fn from_device(
         instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
@@ -630,6 +656,7 @@ impl GpuRenderer {
 
         Ok(Self {
             instance,
+            adapter,
             device,
             queue,
             format,

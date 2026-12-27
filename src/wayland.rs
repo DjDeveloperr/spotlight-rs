@@ -491,13 +491,36 @@ impl AppState {
 }
 
 fn configure_surface(surface: &wgpu::Surface<'_>, renderer: &GpuRenderer, phys_w: u32, phys_h: u32) {
+    let caps = surface.get_capabilities(&renderer.adapter);
+    let alpha_mode = [
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::PostMultiplied,
+        wgpu::CompositeAlphaMode::Auto,
+        wgpu::CompositeAlphaMode::Opaque,
+    ]
+    .into_iter()
+    .find(|m| caps.alpha_modes.contains(m))
+    .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        caps.present_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::PresentMode::Fifo)
+    };
+    let format = if caps.formats.contains(&renderer.format) {
+        renderer.format
+    } else {
+        caps.formats.first().copied().unwrap_or(renderer.format)
+    };
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: renderer.format,
+        format,
         width: phys_w.max(1),
         height: phys_h.max(1),
-        present_mode: wgpu::PresentMode::Fifo,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        present_mode,
+        alpha_mode,
         view_formats: vec![],
         desired_maximum_frame_latency: 2,
     };
