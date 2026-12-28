@@ -161,7 +161,7 @@ fn capture_or_gradient(w: u32, h: u32) -> Vec<u8> {
             image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
         return resized.into_raw();
     }
-    // Fallback rich colorful Tahoe wallpaper gradient so Liquid Glass refraction is clearly visible
+    // Fallback rich colorful wallpaper gradient so Liquid Glass refraction is clearly visible
     let mut buf = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {

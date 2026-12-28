@@ -1,7 +1,7 @@
 // =============================================================================
 // Spotlight GPU Shaders (WGSL)
 // 1. Dual-Kawase blur (downsample + upsample) for smooth frosted backdrop
-// 2. macOS 26 Tahoe Liquid Glass with analytic G^2 continuous squircle SDF,
+// 2. Liquid Glass with analytic G^2 continuous squircle SDF,
 //    optical edge refraction + chromatic dispersion, specular rim, and drop shadow
 // 3. Instanced continuous-squircle UI primitives (selection pills, chips, cards)
 // 4. Textured quads (HiDPI glyph atlas & RGBA icons/thumbnails with squircle mask)
@@ -105,7 +105,7 @@ fn saturate_color(c: vec3<f32>, amount: f32) -> vec3<f32> {
 }
 
 // -----------------------------------------------------------------------------
-// macOS 26/27 Tahoe Liquid Glass Surface Pass
+// Liquid Glass Surface Pass
 // Physical 3D convex dome Snell refraction + optical clarity + dual-corner
 // anisotropic Fresnel specular rim (no opaque flat border!)
 // -----------------------------------------------------------------------------

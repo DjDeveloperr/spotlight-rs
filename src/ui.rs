@@ -1686,7 +1686,7 @@ impl SpotlightUi {
                             HeroKind::Rich { .. } => unreachable!(),
                         };
 
-                        // Hero icon circular glass orb (macOS 26 Tahoe orb inside r=20 Hero capsule!)
+                        // Hero icon circular glass orb inside r=20 Hero capsule
                         let icon_box = [list_x + 16.0, hero_y + (HERO_H - 42.0) * 0.5, 42.0, 42.0];
                         rects.push(RectInstance {
                             rect: icon_box,
