@@ -132,6 +132,7 @@ fn render_screenshot(out_path: &std::path::Path, query: Option<&str>, quicklook:
     if quicklook {
         ui.quick_look = true;
     }
+    *engine.windows.write().unwrap() = engine::windows::discover().unwrap_or_default();
     ui.run_search_blocking(&mut engine);
     ui.snap_all_springs();
     // Run one build so tab_x/tab_w targets update, snap them, then build final draw list

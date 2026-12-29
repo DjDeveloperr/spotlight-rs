@@ -15,6 +15,8 @@ pub struct DesktopApp {
     pub keywords: String,
     pub icon: String,
     pub exec: String,
+    pub window_keys: Vec<(String, u8)>,
+    pub new_window: Option<Vec<String>>,
     pub path: PathBuf,
     pub terminal: bool,
 }
@@ -208,7 +210,14 @@ pub fn spawn_fs_watcher(
 
 fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
     let content = std::fs::read_to_string(path).ok()?;
+    parse_desktop(&content, path, fname)
+}
+
+pub(super) fn parse_desktop(content: &str, path: &Path, fname: &str) -> Option<DesktopApp> {
     let mut in_entry = false;
+    let mut startup_wm_class = String::new();
+    let mut in_new_window = false;
+    let mut new_window = None;
     let mut name = String::new();
     let mut comment = String::new();
     let mut generic = String::new();
@@ -227,9 +236,10 @@ fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
+            in_new_window = matches!(
+                line, "[Desktop Action new-window]" | "[Desktop Action NewWindow]"
+                    | "[Desktop Action new-empty-window]"
+            );
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -237,6 +247,16 @@ fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
         };
         let k = k.trim();
         let v = v.trim();
+        if !in_entry {
+            if in_new_window && k == "Exec" {
+                // Tokenize the desktop action, never run its Exec line through a shell.
+                new_window = shlex::split(v).map(|mut args| {
+                    args.retain(|arg| !matches!(arg.as_str(), "%U" | "%u" | "%F" | "%f"));
+                    args
+                });
+            }
+            continue;
+        }
         match k {
             "Type" => typ = v.to_string(),
             "Name" => name = v.to_string(),
@@ -245,6 +265,7 @@ fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
             "Keywords" => keywords = v.replace(';', " "),
             "Icon" => icon = v.to_string(),
             "Exec" => exec = v.to_string(),
+            "StartupWMClass" => startup_wm_class = v.to_string(),
             "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
             "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
@@ -267,6 +288,7 @@ fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
         "Application".into()
     };
 
+    let window_keys = super::windows::keys(fname, &startup_wm_class, &exec, &name);
     Some(DesktopApp {
         id: format!("app:{}", fname),
         name,
@@ -274,6 +296,8 @@ fn parse_desktop_file(path: &Path, fname: &str) -> Option<DesktopApp> {
         keywords,
         icon,
         exec,
+        window_keys,
+        new_window,
         path: path.to_path_buf(),
         terminal,
     })
@@ -310,7 +334,13 @@ pub fn launch_detached(program: &str, args: &[&str]) {
     let _ = Command::new(program).args(args).spawn();
 }
 
-pub fn launch_desktop_app(app: &DesktopApp) {
+pub fn launch_desktop_app(app: &DesktopApp, new_window: bool) {
+    if new_window && !app.terminal
+        && let Some((program, args)) = app.new_window.as_deref().and_then(|a| a.split_first())
+    {
+        launch_detached(program, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        return;
+    }
     if let Some(p) = app.path.to_str() {
         launch_detached("gio", &["launch", p]);
     }

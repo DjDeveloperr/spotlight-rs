@@ -204,10 +204,6 @@ impl SpotlightUi {
         }
 
         self.theme = theme;
-        self.categories = engine.categories();
-        if !self.categories.contains(&self.category) {
-            self.category = Category::All;
-        }
         self.hovered_row = None;
         self.closing = false;
         self.toast_msg = None;
@@ -215,19 +211,7 @@ impl SpotlightUi {
         self.opened_at = now;
         self.last_type_at = now;
 
-        let saved_scroll = self.scroll_target;
-        self.response = engine.search(&self.query, &self.category, 28);
-        let total = self.total_selectable();
-        if total == 0 {
-            self.selected = 0;
-        } else if self.selected >= total {
-            self.selected = total - 1;
-        }
-        self.refresh_quick_look_cache();
-        self.update_targets();
-        let max_scroll = (self.content_height() - LIST_MAX_H).max(0.0);
-        self.scroll_target = saved_scroll.clamp(0.0, max_scroll);
-        self.scroll_y.set_target(self.scroll_target);
+        self.refresh_search(engine);
 
         self.open_progress.stiffness = 480.0;
         self.open_progress.damping = 29.0;
@@ -314,7 +298,16 @@ impl SpotlightUi {
             self.category = Category::All;
         }
         let saved_scroll = self.scroll_target;
+        // Preserve an explicitly selected window if provider results arrive or MRU order changes.
+        let window_id = self.selected_item()
+            .filter(|item| matches!(item.action, ItemAction::Window { .. }))
+            .map(|item| item.id.clone());
         self.response = engine.search(&self.query, &self.category, 28);
+        if let Some(id) = window_id
+            && let Some(index) = self.response.items.iter().position(|item| item.id == id)
+        {
+            self.selected = index + usize::from(self.response.hero.is_some());
+        }
         let total = self.total_selectable();
         if total == 0 {
             self.selected = 0;
@@ -536,7 +529,7 @@ impl SpotlightUi {
             });
         } else {
             let (snippet, verb, sec) = match &item.action {
-                ItemAction::App(app) => {
+                ItemAction::App { app, running } => {
                     let mut lines = Vec::new();
                     if !app.comment.is_empty() {
                         lines.push(app.comment.clone());
@@ -545,7 +538,19 @@ impl SpotlightUi {
                     if !app.exec.is_empty() {
                         lines.push(format!("Command:\n{}", app.exec));
                     }
-                    (lines.join("\n\n"), "Launch".to_string(), None)
+                    if *running {
+                        lines.insert(0, item.subtitle.clone());
+                        (lines.join("\n\n"), "Switch".into(), Some("New Window".into()))
+                    } else {
+                        (lines.join("\n\n"), "Launch".into(), None)
+                    }
+                }
+                ItemAction::Window { app, .. } => {
+                    (
+                        item.subtitle.clone(),
+                        "Switch".into(),
+                        app.as_ref().map(|_| "New Window".into()),
+                    )
                 }
                 ItemAction::Command { exec, .. } => {
                     let text = format!("Menu Path:\n{}\n\nCommand:\n{}", item.subtitle, exec);

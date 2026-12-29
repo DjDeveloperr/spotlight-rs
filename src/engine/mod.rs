@@ -1,11 +1,16 @@
+mod app_search;
 pub mod apps;
 pub mod calc;
 pub mod convert;
 pub mod files;
+pub mod hyprland;
 pub mod omarchy;
 pub mod providers;
 pub mod timezone;
 pub mod web;
+pub mod windows;
+#[cfg(test)]
+mod window_tests;
 
 use crate::config::{self, Config};
 use apps::DesktopApp;
@@ -91,7 +96,15 @@ pub enum HeroKind {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum ItemAction {
-    App(DesktopApp),
+    App {
+        app: Box<DesktopApp>,
+        running: bool,
+    },
+    Window {
+        address: String,
+        pid: i64,
+        app: Option<Box<DesktopApp>>,
+    },
     Command {
         id: String,
         exec: String,
@@ -161,6 +174,7 @@ struct FrecencyEntry {
 
 pub struct SearchEngine {
     cfg: Config,
+    pub windows: windows::Snapshot,
     apps: Arc<RwLock<Vec<DesktopApp>>>,
     apps_fingerprint: Arc<AtomicU64>,
     commands: Arc<RwLock<Vec<OmarchyCommand>>>,
@@ -242,6 +256,7 @@ impl SearchEngine {
 
         Self {
             cfg,
+            windows: windows::Snapshot::default(),
             apps,
             apps_fingerprint,
             commands,
@@ -357,7 +372,11 @@ impl SearchEngine {
         let q = query.trim();
 
         // 0. Query extensible providers (scoped tab, keyword trigger, global search, or live status)
-        let allow_global = matches!(category, Category::All);
+        // Bare app names (e.g. "cirrus" or "lyra") win over provider keywords.
+        // A trailing space still requests the provider dashboard.
+        let exact_app = matches!(category, Category::All)
+            && self.apps.read().is_ok_and(|apps| app_search::bare_app(query, &apps));
+        let allow_global = matches!(category, Category::All) && !exact_app;
         let (active_scope, provider_results, providers_loading) = if blocking {
             let (scope, res) =
                 self.providers
@@ -372,7 +391,7 @@ impl SearchEngine {
 
         // 1. Instant built-in hero answers (calc, currency/unit conversion, timezone/world clock)
         let mut hero = None;
-        if !q.is_empty() && matches!(category, Category::All) && !scoped_to_provider {
+        if !q.is_empty() && matches!(category, Category::All) && !scoped_to_provider && !exact_app {
             if let Some(conv) = convert::evaluate(q, &self.currencies) {
                 hero = Some(HeroKind::Convert {
                     from: conv.from_display,
@@ -511,54 +530,26 @@ impl SearchEngine {
             if matches!(category, Category::All | Category::Apps)
                 && let Ok(apps) = self.apps.read()
             {
-                for app in apps.iter() {
-                    let score = if let Some(p) = pat.as_ref() {
-                        let s_name = p
-                            .score(Utf32Str::new(&app.name, &mut buf), &mut self.matcher)
-                            .unwrap_or(0) as f64;
-                        let s_extra = if s_name == 0.0 {
-                            let extra = format!("{} {}", app.comment, app.keywords);
-                            p.score(Utf32Str::new(&extra, &mut buf), &mut self.matcher)
-                                .unwrap_or(0) as f64
-                                * 0.55
-                        } else {
-                            0.0
-                        };
-                        let base = s_name.max(s_extra);
-                        if base <= hero_min_score {
-                            continue;
-                        }
-                        let prefix_bonus = if app.name.to_ascii_lowercase().starts_with(&q_low) {
-                            220.0
-                        } else {
-                            0.0
-                        };
-                        base + prefix_bonus + 180.0 + frec_boost(&app.id)
-                    } else {
-                        let fb = frec_boost(&app.id);
-                        if matches!(category, Category::All) && fb <= 0.0 {
+                let snapshot = self.windows.read().ok();
+                let clients = snapshot.as_deref().map_or(&[][..], Vec::as_slice);
+                items.extend(app_search::search(
+                    &apps,
+                    clients,
+                    q,
+                    pat.as_ref(),
+                    &mut self.matcher,
+                    |id| {
+                        let fb = frec_boost(id);
+                        if !q.is_empty() {
+                            180.0 + fb
+                        } else if matches!(category, Category::All) && fb == 0.0 {
                             10.0
                         } else {
                             200.0 + fb
                         }
-                    };
-
-                    items.push(SearchItem {
-                        id: app.id.clone(),
-                        title: app.name.clone(),
-                        subtitle: app.comment.clone(),
-                        hint: "App".into(),
-                        category_tag: "Apps".into(),
-                        icon: IconHint::DesktopIcon(app.icon.clone()),
-                        action: ItemAction::App(app.clone()),
-                        preview_path: None,
-                        preview_url: None,
-                        preview_subtitle: None,
-                        file_size: None,
-                        file_kind: None,
-                        score,
-                    });
-                }
+                    },
+                    hero_min_score,
+                ));
             }
 
             // 4. Omarchy Actions
@@ -728,10 +719,32 @@ impl SearchEngine {
     }
 
     pub fn execute_item(&self, item: &SearchItem, secondary: bool) -> ExecuteOutcome {
-        self.record_use(&item.id);
+        // Window addresses are ephemeral. Only persist usage against a stable app ID.
         match &item.action {
-            ItemAction::App(app) => {
-                apps::launch_desktop_app(app);
+            ItemAction::Window { app: Some(app), .. } => self.record_use(&app.id),
+            ItemAction::Window { app: None, .. } => {}
+            _ => self.record_use(&item.id),
+        }
+        match &item.action {
+            ItemAction::App { .. } | ItemAction::Window { .. } => {
+                let needs_window =
+                    !secondary || matches!(item.action, ItemAction::Window { app: None, .. });
+                let live = needs_window.then(windows::discover).flatten();
+                let apps = self.apps.read().unwrap_or_else(|e| e.into_inner());
+                let selected = windows::select(&item.action, secondary, &apps, live.as_deref());
+                drop(apps);
+                match selected {
+                    windows::Activation::Launch(app, new_window) => {
+                        apps::launch_desktop_app(app, new_window)
+                    }
+                    windows::Activation::Focus(client) if client.focus() => {}
+                    _ => {
+                        return ExecuteOutcome::KeepOpen {
+                            toast: Some("Window unavailable".into()),
+                            refresh: true,
+                        };
+                    }
+                }
                 ExecuteOutcome::Close
             }
             ItemAction::Command { exec, .. } => {

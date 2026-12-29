@@ -46,6 +46,8 @@ walkdir = "2"
 dirs = "5"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 libc = "0.2"
+rustix = { version = "1", features = ["net"] }
+shlex = "2"
 libglass = { git = "https://github.com/DjDeveloperr/libglass", branch = "main" }
 
 [profile.release]

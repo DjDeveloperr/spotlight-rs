@@ -1,6 +1,6 @@
 use crate::config::{self, Config, Theme};
 use crate::engine::providers::ProviderManifest;
-use crate::engine::SearchEngine;
+use crate::engine::{SearchEngine, hyprland, windows};
 use crate::renderer::{GlassUniform, GpuRenderer};
 use crate::ui::{CANVAS_H, CANVAS_W, GLASS_TOP_PAD, SpotlightUi};
 use libglass::{GlassRegion, GlassSurface, Material};
@@ -103,6 +103,7 @@ struct AppState {
 
     renderer: GpuRenderer,
     engine: SearchEngine,
+    wake_tx: channel::Sender<UiWakeup>,
     ui: SpotlightUi,
 
     window: Option<ActiveWindow>,
@@ -115,9 +116,7 @@ struct AppState {
 impl AppState {
     fn focused_monitor_geometry(&self) -> (i32, i32, i32, i32, i32) {
         // Query Hyprland for exact focused monitor logical rect + scale (fast & exact)
-        if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output()
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        if let Some(val) = hyprland::query::<serde_json::Value>("monitors")
             && let Some(arr) = val.as_array()
         {
             let mon = arr
@@ -165,6 +164,10 @@ impl AppState {
             return;
         }
 
+        let tx = self.wake_tx.clone();
+        self.engine.windows = windows::watch(move || {
+            let _ = tx.send(UiWakeup::RefreshSearch);
+        });
         let (mx, my, mw, mh, scale) = self.focused_monitor_geometry();
         let canvas_w = CANVAS_W as i32;
         let canvas_h = CANVAS_H as i32;
@@ -284,6 +287,7 @@ impl AppState {
     }
 
     fn destroy_window(&mut self) {
+        self.engine.windows = windows::Snapshot::default();
         if let Some(shm) = &self.glass_shm {
             shm.set_inactive();
         }
@@ -659,6 +663,7 @@ pub fn run(daemon_mode: bool, initial_query: Option<String>) -> Result<(), Strin
         modifiers: Modifiers::default(),
         renderer,
         engine,
+        wake_tx,
         ui,
         window: None,
         glass_shm: GlassSurface::open(1),

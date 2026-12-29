@@ -51,6 +51,12 @@ spotlight --toggle
 
 ---
 
+## Switch to an open window
+
+On Hyprland, search **All** or **Apps** by application name or window title. A **Switch** row shows the workspace and current title. Press **Enter** to focus the most recently used window, or choose a specific window with the arrow keys. A closed app launches normally. **Ctrl+Enter** requests a new window using the app’s desktop action when available, otherwise it launches the app again. Single-instance apps may reuse their existing window.
+
+When an app name is also a provider keyword, type the name alone to select the app. Add a space or search terms to use the provider, for example `cirrus ` or `lyra jazz`. Other compositors keep the normal desktop launcher behavior.
+
 ## CLI & IPC Commands
 
 | Command | Description |
