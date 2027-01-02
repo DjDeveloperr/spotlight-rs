@@ -6,6 +6,7 @@ pub mod files;
 pub mod hyprland;
 pub mod omarchy;
 pub mod providers;
+pub mod rank;
 pub mod timezone;
 pub mod web;
 pub mod windows;
@@ -17,14 +18,14 @@ use apps::DesktopApp;
 use convert::CurrencyStore;
 use files::{FileKind, IndexedFile};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
+use nucleo_matcher::{Config as MatcherConfig, Matcher};
 use omarchy::OmarchyCommand;
 use providers::{
     ActiveProviderScope, ProviderAction, ProviderHero, ProviderIcon, ProviderManager,
     ProviderModifiers, ProviderQueryResult,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -172,6 +173,85 @@ struct FrecencyEntry {
     last_used: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrecencyStore {
+    global: HashMap<String, FrecencyEntry>,
+    #[serde(default)]
+    queries: HashMap<String, HashMap<String, FrecencyEntry>>,
+}
+
+impl FrecencyStore {
+    fn global_boost(&self, id: &str, now: u64) -> f64 {
+        let Some(e) = self.global.get(id) else {
+            return 0.0;
+        };
+        let age_days = (now.saturating_sub(e.last_used) as f64) / 86400.0;
+        ((e.count as f64).ln_1p() * 85.0 / (1.0 + age_days / 14.0)).min(180.0)
+    }
+
+    fn query_affinity_boost(&self, query: &str, id: &str, now: u64) -> f64 {
+        let q_key = rank::fold_text(query.trim());
+        if q_key.is_empty() {
+            return 0.0;
+        }
+        let exact = self
+            .queries
+            .get(&q_key)
+            .and_then(|m| m.get(id))
+            .map(|e| {
+                let age_days = (now.saturating_sub(e.last_used) as f64) / 86400.0;
+                ((e.count as f64).ln_1p() * 195.0 / (1.0 + age_days / 21.0)).min(280.0)
+            })
+            .unwrap_or(0.0);
+
+        let mut prefix_best = 0.0f64;
+        for (stored_q, bucket) in &self.queries {
+            if stored_q.len() > q_key.len()
+                && stored_q.starts_with(&q_key)
+                && let Some(e) = bucket.get(id)
+            {
+                let age_days = (now.saturating_sub(e.last_used) as f64) / 86400.0;
+                let s = ((e.count as f64).ln_1p() * 95.0 / (1.0 + age_days / 21.0)).min(130.0);
+                prefix_best = prefix_best.max(s);
+            }
+        }
+        exact.max(prefix_best)
+    }
+
+    fn record(&mut self, id: &str, query: &str, now: u64) {
+        let e = self.global.entry(id.to_string()).or_insert(FrecencyEntry {
+            count: 0,
+            last_used: 0,
+        });
+        e.count = e.count.saturating_add(1);
+        e.last_used = now;
+
+        let q_key = rank::fold_text(query.trim());
+        let q_len = q_key.chars().count();
+        if (1..=32).contains(&q_len) {
+            let bucket = self.queries.entry(q_key).or_default();
+            let qe = bucket.entry(id.to_string()).or_insert(FrecencyEntry {
+                count: 0,
+                last_used: 0,
+            });
+            qe.count = qe.count.saturating_add(1);
+            qe.last_used = now;
+
+            // Keep query affinity table bounded
+            if self.queries.len() > 256
+                && let Some(oldest_key) = self
+                    .queries
+                    .iter()
+                    .min_by_key(|(_, b)| b.values().map(|v| v.last_used).max().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+            {
+                self.queries.remove(&oldest_key);
+            }
+        }
+    }
+}
+
 pub struct SearchEngine {
     cfg: Config,
     pub windows: windows::Snapshot,
@@ -181,7 +261,7 @@ pub struct SearchEngine {
     files: Arc<RwLock<Vec<IndexedFile>>>,
     last_file_scan: Arc<Mutex<Instant>>,
     file_scan_running: Arc<AtomicBool>,
-    frecency: Arc<RwLock<HashMap<String, FrecencyEntry>>>,
+    frecency: Arc<RwLock<FrecencyStore>>,
     currencies: CurrencyStore,
     matcher: Matcher,
     pub providers: Arc<ProviderManager>,
@@ -419,75 +499,36 @@ impl SearchEngine {
         let now = now_unix();
         let frec = self.frecency.read().ok();
         let frec_boost = |id: &str| -> f64 {
-            let Some(map) = frec.as_ref() else {
-                return 0.0;
-            };
-            let Some(e) = map.get(id) else {
-                return 0.0;
-            };
-            let age_days = (now.saturating_sub(e.last_used) as f64) / 86400.0;
-            (e.count as f64).ln_1p() * 140.0 / (1.0 + age_days / 14.0)
+            frec.as_ref()
+                .map_or(0.0, |store| store.global_boost(id, now))
+        };
+        let query_boost = |id: &str| -> f64 {
+            frec.as_ref()
+                .map_or(0.0, |store| store.query_affinity_boost(q, id, now))
         };
 
-        let mut items = Vec::new();
-
-        // 1b. Merge Provider heroes & items
+        // 1b. Promote any provider hero first so hero_min_score knows whether a hero card is active.
         for pr in &provider_results {
             if hero.is_none()
                 && let Some(ph) = &pr.response.hero
             {
                 hero = Some(provider_hero_to_hero_kind(pr, ph));
             }
-            for pi in &pr.response.items {
-                let full_id = format!("provider:{}:{}", pr.provider_id, pi.id);
-                let icon = convert_provider_icon(pi.icon.as_ref(), &pr.provider_icon);
-                let cat_tag = if pi.category.is_empty() {
-                    pr.provider_name.clone()
-                } else {
-                    pi.category.clone()
-                };
-                let hint = if pi.hint.is_empty() {
-                    pr.provider_name.clone()
-                } else {
-                    pi.hint.clone()
-                };
-                let (preview_path, preview_url) = match pi.preview_image.as_deref() {
-                    Some(img) if img.starts_with("http://") || img.starts_with("https://") => {
-                        (None, Some(img.to_string()))
-                    }
-                    Some(img) if img.starts_with("file://") => {
-                        (Some(PathBuf::from(img.trim_start_matches("file://"))), None)
-                    }
-                    Some(img) if !img.is_empty() => (Some(PathBuf::from(img)), None),
-                    _ => (None, None),
-                };
-                let score_base = if pr.scoped {
-                    pi.score
-                } else {
-                    // Blend global provider scores cleanly alongside local apps/actions/files
-                    pi.score + pr.priority * 0.65
-                };
-                items.push(SearchItem {
-                    id: full_id.clone(),
-                    title: pi.title.clone(),
-                    subtitle: pi.subtitle.clone(),
-                    hint,
-                    category_tag: cat_tag,
-                    icon,
-                    action: ItemAction::Provider {
-                        provider_id: pr.provider_id.clone(),
-                        action: pi.action.clone(),
-                        secondary: pi.secondary_action.clone(),
-                    },
-                    preview_path,
-                    preview_url,
-                    preview_subtitle: pi.preview_subtitle.clone(),
-                    file_size: None,
-                    file_kind: None,
-                    score: score_base + frec_boost(&full_id) * 0.35,
-                });
-            }
         }
+
+        let pat = if q.is_empty() {
+            None
+        } else {
+            Some(Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart))
+        };
+        let q_fold = rank::fold_text(q);
+        let hero_min_score = if hero.is_some() && !q.is_empty() {
+            520.0
+        } else {
+            0.0
+        };
+
+        let mut items = Vec::new();
 
         // If scoped to a provider (tab or keyword trigger), don't pollute with unrelated local items
         if !scoped_to_provider {
@@ -509,24 +550,11 @@ impl SearchEngine {
                     preview_subtitle: None,
                     file_size: None,
                     file_kind: None,
-                    score: 1200.0,
+                    score: 1480.0,
                 });
             }
 
-            let pat = if q.is_empty() {
-                None
-            } else {
-                Some(Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart))
-            };
-            let mut buf = Vec::new();
-            let q_low = q.to_ascii_lowercase();
-
-            // 3. Applications
-            let hero_min_score = if hero.is_some() && !q.is_empty() {
-                160.0
-            } else {
-                0.0
-            };
+            // 3. Applications & open windows
             if matches!(category, Category::All | Category::Apps)
                 && let Ok(apps) = self.apps.read()
             {
@@ -541,7 +569,7 @@ impl SearchEngine {
                     |id| {
                         let fb = frec_boost(id);
                         if !q.is_empty() {
-                            180.0 + fb
+                            fb + query_boost(id)
                         } else if matches!(category, Category::All) && fb == 0.0 {
                             10.0
                         } else {
@@ -556,32 +584,35 @@ impl SearchEngine {
             if matches!(category, Category::All | Category::Actions)
                 && let Ok(cmds) = self.commands.read()
             {
+                let wants_destructive = q_fold.contains("remove")
+                    || q_fold.contains("uninstall")
+                    || q_fold.contains("delete");
                 for cmd in cmds.iter() {
-                    let score = if let Some(p) = pat.as_ref() {
-                        let s_title = p
-                            .score(Utf32Str::new(&cmd.title, &mut buf), &mut self.matcher)
-                            .unwrap_or(0) as f64;
-                        let s_kw = p
-                            .score(Utf32Str::new(&cmd.keywords, &mut buf), &mut self.matcher)
-                            .unwrap_or(0) as f64
-                            * 0.65;
-                        let base = s_title.max(s_kw);
+                    let score = if !q.is_empty() {
+                        let s_title =
+                            rank::score_primary(q, &cmd.title, pat.as_ref(), &mut self.matcher);
+                        let s_meta = if s_title < 760.0 {
+                            let combined =
+                                format!("{} {} {}", cmd.title, cmd.breadcrumb, cmd.keywords);
+                            rank::score_metadata(q, &combined) * 0.85
+                        } else {
+                            0.0
+                        };
+                        let base = s_title.max(s_meta);
                         if base <= hero_min_score {
                             continue;
                         }
-                        let prefix_bonus = if cmd.title.to_ascii_lowercase().starts_with(&q_low) {
-                            140.0
-                        } else {
-                            0.0
-                        };
-                        let destructive_penalty = if cmd.breadcrumb.starts_with("Remove")
-                            && !q_low.contains("remove")
-                        {
-                            -65.0
-                        } else {
-                            0.0
-                        };
-                        base + prefix_bonus + 90.0 + destructive_penalty + frec_boost(&cmd.id)
+                        let destructive_penalty =
+                            if cmd.breadcrumb.starts_with("Remove") && !wants_destructive {
+                                -120.0
+                            } else {
+                                0.0
+                            };
+                        let domain_weight = if s_title >= s_meta { 120.0 } else { 40.0 };
+                        base + domain_weight
+                            + destructive_penalty
+                            + frec_boost(&cmd.id)
+                            + query_boost(&cmd.id)
                     } else {
                         if matches!(category, Category::All) {
                             continue;
@@ -615,27 +646,36 @@ impl SearchEngine {
                 && let Ok(files) = self.files.read()
             {
                 for f in files.iter() {
-                    let score = if let Some(p) = pat.as_ref() {
-                        let s_name = p
-                            .score(Utf32Str::new(&f.name, &mut buf), &mut self.matcher)
-                            .unwrap_or(0) as f64;
-                        let s_dir = if s_name == 0.0 {
-                            p.score(Utf32Str::new(&f.short_dir, &mut buf), &mut self.matcher)
-                                .unwrap_or(0) as f64
-                                * 0.45
+                    let file_id = format!("file:{}", f.path.display());
+                    let score = if !q.is_empty() {
+                        let s_name =
+                            rank::score_primary(q, &f.name, pat.as_ref(), &mut self.matcher);
+                        let s_stem = f
+                            .path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|stem| *stem != f.name)
+                            .map(|stem| {
+                                rank::score_primary(q, stem, pat.as_ref(), &mut self.matcher) * 0.97
+                            })
+                            .unwrap_or(0.0);
+                        let best_name = s_name.max(s_stem);
+                        let s_dir = if best_name == 0.0 {
+                            rank::score_metadata(q, &f.short_dir) * 0.72
                         } else {
                             0.0
                         };
-                        let base = s_name.max(s_dir);
+                        let base = best_name.max(s_dir);
                         if base <= hero_min_score {
                             continue;
                         }
-                        let prefix_bonus = if f.name.to_ascii_lowercase().starts_with(&q_low) {
-                            120.0
-                        } else {
-                            0.0
-                        };
-                        base + prefix_bonus
+                        let age_days = (now.saturating_sub(f.mtime) as f64) / 86400.0;
+                        let recency_bonus = 55.0 / (1.0 + age_days / 7.0);
+                        let domain_weight = if best_name > 0.0 { 60.0 } else { 10.0 };
+                        base + domain_weight
+                            + recency_bonus
+                            + frec_boost(&file_id)
+                            + query_boost(&file_id)
                     } else {
                         if matches!(category, Category::All) {
                             continue;
@@ -650,7 +690,7 @@ impl SearchEngine {
                         FileKind::Audio | FileKind::Other => IconHint::Glyph("file".into()),
                     };
                     items.push(SearchItem {
-                        id: format!("file:{}", f.path.display()),
+                        id: file_id,
                         title: f.name.clone(),
                         subtitle: format!("{} · {}", f.short_dir, files::human_size(f.size)),
                         hint: match f.kind {
@@ -670,6 +710,137 @@ impl SearchEngine {
                         file_kind: Some(f.kind),
                         score,
                     });
+                }
+            }
+        }
+
+        // 6. Blend external provider items with calibration, SERP suppression, host deduplication,
+        //    and per-provider diversity caps in unscoped `All` mode.
+        let has_strong_local = !scoped_to_provider && items.iter().any(|i| i.score >= 1050.0);
+        let has_any_local = !scoped_to_provider && !items.is_empty();
+
+        for pr in &provider_results {
+            let mut candidates: Vec<(SearchItem, bool, Option<String>)> = Vec::new();
+            for pi in &pr.response.items {
+                let full_id = format!("provider:{}:{}", pr.provider_id, pi.id);
+                let icon = convert_provider_icon(pi.icon.as_ref(), &pr.provider_icon);
+                let cat_tag = if pi.category.is_empty() {
+                    pr.provider_name.clone()
+                } else {
+                    pi.category.clone()
+                };
+                let hint = if pi.hint.is_empty() {
+                    pr.provider_name.clone()
+                } else {
+                    pi.hint.clone()
+                };
+                let (preview_path, preview_url) = match pi.preview_image.as_deref() {
+                    Some(img) if img.starts_with("http://") || img.starts_with("https://") => {
+                        (None, Some(img.to_string()))
+                    }
+                    Some(img) if img.starts_with("file://") => {
+                        (Some(PathBuf::from(img.trim_start_matches("file://"))), None)
+                    }
+                    Some(img) if !img.is_empty() => (Some(PathBuf::from(img)), None),
+                    _ => (None, None),
+                };
+
+                let is_history = hint.eq_ignore_ascii_case("history")
+                    || cat_tag.eq_ignore_ascii_case("history");
+                let is_serp = is_history && rank::is_serp_history(&pi.title, &pi.subtitle);
+
+                let score = if pr.scoped || q.is_empty() {
+                    let base = if pr.scoped {
+                        pi.score
+                    } else {
+                        pi.score + pr.priority * 0.65
+                    };
+                    base + frec_boost(&full_id) * 0.35 + query_boost(&full_id) * 0.5
+                } else {
+                    // Never clutter global results with Google/Bing/DDG search-engine history pages
+                    // whenever any real local or non-SERP result exists.
+                    if is_serp && (has_strong_local || has_any_local) {
+                        continue;
+                    }
+                    let calibrated = rank::calibrate_global_provider_score(
+                        q,
+                        &pr.provider_id,
+                        &pi.title,
+                        &pi.subtitle,
+                        &hint,
+                        &cat_tag,
+                        pi.score,
+                        pr.priority,
+                        pat.as_ref(),
+                        &mut self.matcher,
+                    );
+                    if calibrated <= hero_min_score.max(1.0) {
+                        continue;
+                    }
+                    calibrated + frec_boost(&full_id) * 0.30 + query_boost(&full_id) * 0.60
+                };
+
+                let host_key = if !pr.scoped && is_history {
+                    rank::extract_host_key(&pi.subtitle)
+                } else {
+                    None
+                };
+
+                candidates.push((
+                    SearchItem {
+                        id: full_id,
+                        title: pi.title.clone(),
+                        subtitle: pi.subtitle.clone(),
+                        hint,
+                        category_tag: cat_tag,
+                        icon,
+                        action: ItemAction::Provider {
+                            provider_id: pr.provider_id.clone(),
+                            action: pi.action.clone(),
+                            secondary: pi.secondary_action.clone(),
+                        },
+                        preview_path,
+                        preview_url,
+                        preview_subtitle: pi.preview_subtitle.clone(),
+                        file_size: None,
+                        file_kind: None,
+                        score,
+                    },
+                    is_serp,
+                    host_key,
+                ));
+            }
+
+            if pr.scoped || q.is_empty() {
+                items.extend(candidates.into_iter().map(|(item, _, _)| item));
+            } else {
+                // Drop SERPs if this provider itself produced non-SERP items
+                let has_non_serp = candidates.iter().any(|(_, serp, _)| !*serp);
+                if has_non_serp {
+                    candidates.retain(|(_, serp, _)| !*serp);
+                }
+
+                candidates.sort_by(|a, b| {
+                    b.0.score
+                        .partial_cmp(&a.0.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.title.cmp(&b.0.title))
+                });
+
+                let max_per_provider = if has_strong_local { 2 } else { 5 };
+                let mut seen_hosts: HashSet<String> = HashSet::new();
+                let mut kept = 0usize;
+                for (item, _, host_key) in candidates {
+                    if let Some(host) = host_key
+                        && !seen_hosts.insert(host)
+                    {
+                        continue;
+                    }
+                    items.push(item);
+                    kept += 1;
+                    if kept >= max_per_provider {
+                        break;
+                    }
                 }
             }
         }
@@ -718,12 +889,12 @@ impl SearchEngine {
         }
     }
 
-    pub fn execute_item(&self, item: &SearchItem, secondary: bool) -> ExecuteOutcome {
+    pub fn execute_item(&self, item: &SearchItem, query: &str, secondary: bool) -> ExecuteOutcome {
         // Window addresses are ephemeral. Only persist usage against a stable app ID.
         match &item.action {
-            ItemAction::Window { app: Some(app), .. } => self.record_use(&app.id),
+            ItemAction::Window { app: Some(app), .. } => self.record_use(&app.id, query),
             ItemAction::Window { app: None, .. } => {}
-            _ => self.record_use(&item.id),
+            _ => self.record_use(&item.id, query),
         }
         match &item.action {
             ItemAction::App { .. } | ItemAction::Window { .. } => {
@@ -930,14 +1101,9 @@ impl SearchEngine {
         format!("Copied {}", label)
     }
 
-    fn record_use(&self, id: &str) {
+    fn record_use(&self, id: &str, query: &str) {
         if let Ok(mut guard) = self.frecency.write() {
-            let e = guard.entry(id.to_string()).or_insert(FrecencyEntry {
-                count: 0,
-                last_used: 0,
-            });
-            e.count = e.count.saturating_add(1);
-            e.last_used = now_unix();
+            guard.record(id, query, now_unix());
             save_frecency(&guard);
         }
     }
@@ -1004,18 +1170,36 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_frecency() -> HashMap<String, FrecencyEntry> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FrecencyDisk {
+    V2(FrecencyStore),
+    Legacy(HashMap<String, FrecencyEntry>),
+}
+
+fn parse_frecency_json(raw: &str) -> FrecencyStore {
+    match serde_json::from_str::<FrecencyDisk>(raw) {
+        Ok(FrecencyDisk::V2(store)) => store,
+        Ok(FrecencyDisk::Legacy(global)) => FrecencyStore {
+            global,
+            queries: HashMap::new(),
+        },
+        Err(_) => FrecencyStore::default(),
+    }
+}
+
+fn load_frecency() -> FrecencyStore {
     let path = config::state_dir().join("frecency.json");
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| parse_frecency_json(&s))
         .unwrap_or_default()
 }
 
-fn save_frecency(map: &HashMap<String, FrecencyEntry>) {
+fn save_frecency(store: &FrecencyStore) {
     let dir = config::state_dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string(map) {
+    if let Ok(json) = serde_json::to_string(store) {
         let _ = std::fs::write(dir.join("frecency.json"), json);
     }
 }

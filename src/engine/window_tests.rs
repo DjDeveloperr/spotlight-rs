@@ -362,3 +362,122 @@ fn running_prefix_beats_incidental_title_and_identical_titles_are_distinct() {
         Activation::Unavailable
     ));
 }
+
+#[test]
+fn ly_lyr_lyra_ranks_lyra_first_with_zero_unrelated_metadata_noise() {
+    let lyra = parse_desktop(
+        "[Desktop Entry]\nName=Lyra\nGenericName=Apple Music\nComment=Native Linux Apple Music desktop client with lossless ALAC playback\nExec=lyra-desktop %U\nKeywords=music;apple;audio;",
+        Path::new("lyra.desktop"),
+        "lyra.desktop",
+    )
+    .unwrap();
+    let actmon = parse_desktop(
+        "[Desktop Entry]\nName=Activity Monitor\nComment=Monitor CPU, Memory, Energy, Disk, and Network activity on Linux\nExec=activity-monitor",
+        Path::new("activity-monitor.desktop"),
+        "activity-monitor.desktop",
+    )
+    .unwrap();
+    let pinta = parse_desktop(
+        "[Desktop Entry]\nName=Pinta\nComment=Easily create and edit images\nExec=pinta",
+        Path::new("pinta.desktop"),
+        "pinta.desktop",
+    )
+    .unwrap();
+    let disks = parse_desktop(
+        "[Desktop Entry]\nName=Disks\nComment=Manage Drives and Media\nExec=gnome-disks",
+        Path::new("disks.desktop"),
+        "disks.desktop",
+    )
+    .unwrap();
+    let draw = parse_desktop(
+        "[Desktop Entry]\nName=LibreOffice Draw\nComment=Create and edit drawings, flow charts and logos\nExec=libreoffice --draw",
+        Path::new("libreoffice-draw.desktop"),
+        "libreoffice-draw.desktop",
+    )
+    .unwrap();
+
+    let apps = [actmon, pinta, disks, draw, lyra];
+    for q in ["Ly", "Lyr", "Lyra", "lyar"] {
+        let rows = search(q, &apps, &[]);
+        assert_eq!(rows.len(), 1, "unexpected noise for query {q:?}: {rows:#?}");
+        assert_eq!(rows[0].title, "Lyra", "wrong top result for {q:?}");
+    }
+
+    // Multi-token metadata search still finds Lyra via "apple music"
+    let music = search("apple music", &apps, &[]);
+    assert_eq!(music.len(), 1);
+    assert_eq!(music[0].title, "Lyra");
+
+    // Acronym & multi-token searches find Activity Monitor cleanly
+    let am = search("am", &apps, &[]);
+    assert_eq!(am[0].title, "Activity Monitor");
+    let act_mon = search("act mon", &apps, &[]);
+    assert_eq!(act_mon[0].title, "Activity Monitor");
+}
+
+#[test]
+fn frecency_migrates_legacy_json_and_learns_per_query_affinity() {
+    let legacy = r#"{"lyra.desktop":{"count":4,"last_used":1700000000}}"#;
+    let mut store = super::parse_frecency_json(legacy);
+    assert_eq!(store.global.get("lyra.desktop").unwrap().count, 4);
+    assert!(store.queries.is_empty());
+
+    let now = 1700000500;
+    store.record("google-chrome.desktop", "ch", now);
+    store.record("google-chrome.desktop", "ch", now);
+    assert!(
+        store.query_affinity_boost("ch", "google-chrome.desktop", now) > 200.0
+    );
+    assert!(
+        store.query_affinity_boost("c", "google-chrome.desktop", now) > 80.0
+    );
+
+    let serialized = serde_json::to_string(&store).unwrap();
+    let roundtrip = super::parse_frecency_json(&serialized);
+    assert_eq!(roundtrip.global.get("lyra.desktop").unwrap().count, 4);
+    assert_eq!(
+        roundtrip.queries["ch"]["google-chrome.desktop"].count,
+        2
+    );
+}
+
+#[test]
+fn global_provider_calibration_demotes_serp_and_caps_history_below_apps() {
+    let pat = Pattern::parse("Lyr", CaseMatching::Ignore, Normalization::Smart);
+    let mut m = Matcher::new(Config::DEFAULT);
+    let serp = super::rank::calibrate_global_provider_score(
+        "Lyr",
+        "cirrus",
+        "lyra apple music linux - Google Search",
+        "https://www.google.com/search?q=lyra+apple+music+linux",
+        "History",
+        "History",
+        727.0,
+        90.0,
+        Some(&pat),
+        &mut m,
+    );
+    assert!(super::rank::is_serp_history(
+        "lyra apple music linux - Google Search",
+        "https://www.google.com/search?q=lyra+apple+music+linux",
+    ));
+    assert!(serp < 300.0, "SERP score too high: {serp}");
+
+    let weak_song = super::rank::calibrate_global_provider_score(
+        "Lyr",
+        "apple-music",
+        "Never Good With Horses",
+        "LYR · Call in the Crash Team",
+        "Song",
+        "Apple Music",
+        950.0,
+        80.0,
+        Some(&pat),
+        &mut m,
+    );
+    let app_prefix = super::rank::score_primary("Lyr", "Lyra", Some(&pat), &mut m) + 300.0;
+    assert!(
+        app_prefix > weak_song + 350.0,
+        "installed app ({app_prefix}) must decisively beat song ({weak_song})"
+    );
+}

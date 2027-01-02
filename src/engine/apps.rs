@@ -11,6 +11,8 @@ use std::time::UNIX_EPOCH;
 pub struct DesktopApp {
     pub id: String,
     pub name: String,
+    pub generic_name: String,
+    pub exec_name: String,
     pub comment: String,
     pub keywords: String,
     pub icon: String,
@@ -283,15 +285,18 @@ pub(super) fn parse_desktop(content: &str, path: &Path, fname: &str) -> Option<D
     let subtitle = if !comment.is_empty() {
         comment
     } else if !generic.is_empty() {
-        generic
+        generic.clone()
     } else {
         "Application".into()
     };
 
+    let exec_name = extract_exec_basename(&exec);
     let window_keys = super::windows::keys(fname, &startup_wm_class, &exec, &name);
     Some(DesktopApp {
         id: format!("app:{}", fname),
         name,
+        generic_name: generic,
+        exec_name,
         comment: subtitle,
         keywords,
         icon,
@@ -301,6 +306,31 @@ pub(super) fn parse_desktop(content: &str, path: &Path, fname: &str) -> Option<D
         path: path.to_path_buf(),
         terminal,
     })
+}
+
+fn extract_exec_basename(exec: &str) -> String {
+    let Some(parts) = shlex::split(exec) else {
+        return String::new();
+    };
+    let mut iter = parts.into_iter().peekable();
+    // Skip `env KEY=VAL ...` wrapper
+    if iter.peek().is_some_and(|p| p == "env" || p.ends_with("/env")) {
+        iter.next();
+    }
+    for tok in iter {
+        if tok.contains('=') && !tok.starts_with('/') {
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        let base = Path::new(&tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&tok);
+        return base.to_string();
+    }
+    String::new()
 }
 
 pub fn launch_detached(program: &str, args: &[&str]) {

@@ -924,7 +924,7 @@ impl SpotlightUi {
         {
             engine.execute_hero(&hero, secondary)
         } else if let Some(item) = self.selected_item().cloned() {
-            engine.execute_item(&item, secondary)
+            engine.execute_item(&item, &self.query, secondary)
         } else {
             return UiOutcome::Continue;
         };

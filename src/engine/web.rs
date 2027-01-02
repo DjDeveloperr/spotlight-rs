@@ -26,6 +26,12 @@ pub fn evaluate(query: &str) -> Option<WebAnswer> {
                 "r" | "reddit" => Some((format!("Search Reddit for “{}”", term), format!("https://www.reddit.com/search/?q={}", enc), "Reddit")),
                 "crates" | "rs" => Some((format!("Search crates.io for “{}”", term), format!("https://crates.io/search?q={}", enc), "crates.io")),
                 "mdn" => Some((format!("Search MDN for “{}”", term), format!("https://developer.mozilla.org/en-US/search?q={}", enc), "MDN")),
+                "npm" => Some((format!("Search npm for “{}”", term), format!("https://www.npmjs.com/search?q={}", enc), "npm")),
+                "pypi" | "py" => Some((format!("Search PyPI for “{}”", term), format!("https://pypi.org/search/?q={}", enc), "PyPI")),
+                "aur" => Some((format!("Search AUR for “{}”", term), format!("https://aur.archlinux.org/packages?K={}", enc), "AUR")),
+                "so" => Some((format!("Search Stack Overflow for “{}”", term), format!("https://stackoverflow.com/search?q={}", enc), "Stack Overflow")),
+                "maps" => Some((format!("Search Google Maps for “{}”", term), format!("https://www.google.com/maps/search/{}", enc), "Google Maps")),
+                "x" | "tw" => Some((format!("Search X for “{}”", term), format!("https://x.com/search?q={}", enc), "X")),
                 _ => None,
             };
             if let Some((title, url, engine)) = bang {

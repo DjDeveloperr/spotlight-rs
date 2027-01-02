@@ -484,17 +484,20 @@ impl ProviderManager {
             .collect()
     }
 
-    /// Detects if `raw_query` triggers a provider keyword (e.g. `m daft punk`, `music`, `play ...`).
+    /// Detects if `raw_query` triggers a provider keyword (e.g. `m `, `m daft punk`, `c github`, `play ...`).
+    /// Requires whitespace after the keyword so typing normal prefixes (`m`, `c`, `b`, `lyra`, `cirrus`)
+    /// never hijacks local app, action, or file search.
     pub fn detect_keyword_scope(&self, raw_query: &str) -> Option<(ProviderManifest, ActiveProviderScope)> {
         let trimmed = raw_query.trim_start();
         if trimmed.is_empty() {
             return None;
         }
 
-        let (first_word, rest) = match trimmed.find(char::is_whitespace) {
-            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
-            None => (trimmed, ""),
+        let Some(idx) = trimmed.find(char::is_whitespace) else {
+            return None;
         };
+        let first_word = &trimmed[..idx];
+        let rest = trimmed[idx..].trim_start();
         let first_low = first_word.to_ascii_lowercase();
 
         for m in self.all_manifests() {
